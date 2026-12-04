@@ -184,4 +184,16 @@ def compute_wait_seconds(cdr, answered):
 
     seconds = (end - start).total_seconds()
 
+    if answered and seconds == 0:
+        # Przy polaczeniach przez kolejke/IVR 3CX wpisuje time-answered = time-start (odebrala centrala,
+        # nie technik). Wtedy czekanie = caly czas polaczenia minus czas rozmowy (duration).
+        time_end = cdr.get("time_end")
+        talk = duration_to_seconds(cdr.get("duration") or "")
+
+        if time_end and talk is not None:
+            fallback = (time_end - start).total_seconds() - talk
+
+            if fallback > 0:
+                return fallback
+
     return seconds if seconds >= 0 else None

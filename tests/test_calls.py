@@ -78,6 +78,19 @@ class TestTimeHelpers(unittest.TestCase):
         self.assertEqual(utils.compute_wait_seconds(cdr, answered=True), 7)    # do odebrania
         self.assertEqual(utils.compute_wait_seconds(cdr, answered=False), 41)  # do rozlaczenia
 
+    def test_queue_call_with_answered_equal_to_start_uses_duration(self):
+        """Kolejka/IVR: 3CX daje time-answered = time-start. Czekanie = (koniec - poczatek) - duration."""
+        cdr = {"time_start": datetime(2026, 12, 4, 8, 10, 0),
+               "time_answered": datetime(2026, 12, 4, 8, 10, 0),
+               "time_end": datetime(2026, 12, 4, 8, 15, 30),
+               "duration": "00:05:03"}
+
+        self.assertEqual(utils.compute_wait_seconds(cdr, answered=True), 27)
+
+        # Odebrane od razu (cale polaczenie = rozmowa): zostaje 0.
+        cdr["duration"] = "00:05:30"
+        self.assertEqual(utils.compute_wait_seconds(cdr, answered=True), 0)
+
     def test_wait_is_none_without_times_or_when_negative(self):
         self.assertIsNone(utils.compute_wait_seconds({}, answered=False))
         self.assertIsNone(utils.compute_wait_seconds(

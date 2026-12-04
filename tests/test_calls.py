@@ -63,7 +63,8 @@ class TestTimeHelpers(unittest.TestCase):
     def test_time_formats_and_empty_values(self):
         expected = datetime(2026, 12, 2, 16, 53, 59)
 
-        for text in ("2026/12/02 16:53:59", "2026-12-02 16:53:59", "2026-12-02T16:53:59", "2026-12-02T16:53:59Z"):
+        for text in ("2026/12/02 16:53:59", "2026-12-02 16:53:59", "2026-12-02T16:53:59", "2026-12-02T16:53:59Z",
+                     "2026.12.02 16:53:59"):  # format z naszego 3CX
             self.assertEqual(utils.parse_cdr_time(text), expected, text)
 
         for text in ("", "0", "-", None, "nie-data", "1970/01/01 00:00:00", "0001/01/01 00:00:00"):

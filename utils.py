@@ -115,8 +115,10 @@ CDR_TIME_FORMATS = (
     "%Y/%m/%d %H:%M:%S",
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%dT%H:%M:%S",
+    "%Y.%m.%d %H:%M:%S",  # format wysylany przez nasz 3CX, np. "2026.12.04 08:12:26"
     "%Y/%m/%d %H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S.%f",
+    "%Y.%m.%d %H:%M:%S.%f",
     "%d/%m/%Y %H:%M:%S",
     "%d-%m-%Y %H:%M:%S",
     "%d.%m.%Y %H:%M:%S",

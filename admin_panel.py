@@ -243,6 +243,7 @@ def is_basic_log_line(line):
         "[GLPI ERROR]",
         "[BLEDNY CDR]",
         "[POMINIETO GLPI]",
+        "[DEDUP]",
         "RECONNECTING IN",
         "CONNECTING TO 3CX",
         "CONNECTED TO 3CX",

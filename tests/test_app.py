@@ -83,6 +83,10 @@ class AppTestCase(unittest.TestCase):
             "GLPI_PHONES_CACHE_TTL": 30,
             "LOG_MAX_BYTES": 5 * 1024 * 1024,
             "LOG_BACKUP_COUNT": 5,
+            # Domyslnie testy dzialaja w trybie "kazdy rekord to osobny ticket" (dawne zachowanie).
+            # Grupowanie nog kolejki i filtr krotkich nieodebranych testuje tests/test_calls.py.
+            "MISSED_CALL_GROUP_WINDOW_SECONDS": 0,
+            "MISSED_CALL_MIN_RING_SECONDS": 0,
         }.items():
             patcher = mock.patch.object(cfg, name, value)
             patcher.start()
@@ -97,6 +101,7 @@ class AppTestCase(unittest.TestCase):
         glpi_client.reset_http_session()
         glpi_cache.GLPI_PHONES_RETRY_AFTER = 0.0
         glpi_cache.GLPI_LOCATION_FETCH_FORBIDDEN_RUNTIME = False
+        cdr_to_glpi.reset_missed_collector()
         db.init_db()
 
     def read_log(self):

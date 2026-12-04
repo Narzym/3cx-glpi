@@ -16,7 +16,7 @@ from glpi_cache import (
     resolve_phone_display_label,
 )
 from logger import log
-from utils import first_non_empty
+from utils import compute_wait_seconds, first_non_empty, format_seconds
 
 
 def resolve_ticket_location_id(cdr):
@@ -121,21 +121,40 @@ def get_ticket_caller_label(cdr):
     return first_non_empty(cdr.get("from_dispname"), cdr.get("from_no"), "nieznany")
 
 
-def build_missed_call_payload(cdr, location_id=None):
-    title = f"Nieodebrane Polaczenie od {get_ticket_caller_label(cdr)}"
-    
-    # Etykieta aparatu: numer + nazwa z GLPI (Zasoby -> Telefony), awaryjnie z configu
-    final_label = resolve_phone_display_label(cdr.get("final_dn"))
+def build_call_content(cdr, final_label, answered):
+    """
+    Tresc ticketu. Linia "Wait time" (ile dzwoniacy czekal na linii) pojawia sie tylko wtedy, gdy 3CX
+    wysyla w CDR znaczniki czasu (time-start, time-answered, time-end), patrz CDR_FIELDS w config.py.
+    Duration to czas z pola duration rekordu CDR.
+    """
 
-    content = (
+    wait_seconds = cdr.get("wait_seconds")
+
+    if wait_seconds is None:
+        wait_seconds = compute_wait_seconds(cdr, answered)
+
+    wait_text = format_seconds(wait_seconds)
+    wait_line = f"Wait time: {wait_text}\n" if wait_text else ""
+
+    return (
         "Automatyczne zgloszenie utworzone na podstawie rekordu CDR z 3CX.\n\n"
 
         f"From: {cdr['from_no']}\n"
         f"Final: {final_label}\n\n"
 
         f"Target: {cdr['to_no']}\n"
+        f"{wait_line}"
         f"Duration: {cdr['duration']}"
     )
+
+
+def build_missed_call_payload(cdr, location_id=None):
+    title = f"Nieodebrane Polaczenie od {get_ticket_caller_label(cdr)}"
+    
+    # Etykieta aparatu: numer + nazwa z GLPI (Zasoby -> Telefony), awaryjnie z configu
+    final_label = resolve_phone_display_label(cdr.get("final_dn"))
+
+    content = build_call_content(cdr, final_label, answered=False)
 
     payload = {
         "input": {
@@ -161,15 +180,7 @@ def build_answered_call_payload(cdr, owner_id, location_id=None):
     # Etykieta aparatu: numer + nazwa z GLPI (Zasoby -> Telefony), awaryjnie z configu
     final_label = resolve_phone_display_label(cdr.get("final_dn"))
 
-    content = (
-        "Automatyczne zgloszenie utworzone na podstawie rekordu CDR z 3CX.\n\n"
-
-        f"From: {cdr['from_no']}\n"
-        f"Final: {final_label}\n\n"
-
-        f"Target: {cdr['to_no']}\n"
-        f"Duration: {cdr['duration']}"
-    )
+    content = build_call_content(cdr, final_label, answered=True)
 
     payload = {
         "input": {

@@ -9,7 +9,7 @@ load_dotenv()
 # =========================
 
 APP_NAME = "3cxToGLPI"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 SERVICE_NAME = os.getenv("SERVICE_NAME", "cdr_to_glpi.service")
 DB_PATH = os.getenv("DB_PATH", "cdrdatabase.db")
 LOG_PATH = os.getenv("LOG_PATH", "logs/cdr_to_glpi.log")
@@ -208,3 +208,45 @@ for number, user_id in OWNER_BY_FINAL_DN_BASE.items():
 # Fallback dla sytuacji, gdy final-dn bedzie puste albo 3CX dziwnie poda numer tylko w to-no.
 OWNER_BY_TO_NO_BASE = OWNER_BY_FINAL_DN_BASE
 OWNER_BY_TO_NO = dict(OWNER_BY_FINAL_DN)
+
+# =========================
+# FORMAT REKORDU CDR
+# =========================
+# Kolejnosc pol w rekordzie CDR wysylanym przez 3CX
+# (3CX: Settings -> CDR -> Manage CDR output fields). MUSI byc zgodna z ustawieniami w 3CX.
+# Wymagane: callid, duration, from-no, from-dispname, to-no, final-dn, final-dispname
+# Opcjonalne (dzieki nim ticket pokaze czas oczekiwania): time-start, time-answered, time-end
+# Pola dopisane w 3CX na koncu rekordu, a nieobecne tutaj, sa ignorowane.
+# Opcjonalnego pola, ktorego 3CX jeszcze nie wysyla, brak nie psuje parsowania.
+CDR_FIELDS = [
+    name.strip().lower()
+    for name in os.getenv("CDR_FIELDS", "callid,duration,from-no,from-dispname,to-no,final-dn,final-dispname").split(",")
+    if name.strip()
+]
+
+# =========================
+# NIEODEBRANE POLACZENIA NA KOLEJKE
+# =========================
+# Nieodebrane polaczenie na kolejke (np. 699, dzwonienie do wszystkich) 3CX zapisuje jako KILKA rekordow
+# (po jednym na kazdy dzwoniacy telefon). Zbieramy je przez tyle sekund i tworzymy z nich JEDEN ticket,
+# a gdy ktos odebral, zaden. Rozmowe odebrana poznajemy takze po rekordach, ktore przyjda zaraz po niej.
+# 0 = bez grupowania (kazdy rekord to osobny ticket, tak jak dawniej).
+MISSED_CALL_GROUP_WINDOW_SECONDS = float(os.getenv("MISSED_CALL_GROUP_WINDOW_SECONDS", "10"))
+
+# Wartosci final-dn oznaczajace zakonczenie polaczenia akcja kolejki (nikt nie odebral), a nie rozmowe
+# z czlowiekiem. 3CX potrafi policzyc im kilka sekund "rozmowy", wiec samo duration > 0 nie wystarcza.
+MISSED_CALL_END_ACTIONS = {
+    name.strip().lower()
+    for name in os.getenv("MISSED_CALL_END_ACTIONS", "EndCall").split(",")
+    if name.strip()
+}
+
+# Numery kolejek (z ich numeru wyswietlamy cel nieodebranego polaczenia, gdy dzwonily telefony wielu techników).
+QUEUE_NUMBERS_BASE = {"517", "699"}
+QUEUE_NUMBERS = expand_with_prefix(QUEUE_NUMBERS_BASE)
+
+# Nieodebrane, ktore dzwonily krocej niz tyle sekund, NIE tworza ticketa (zwykle pomylka albo odlozona sluchawka).
+# Czas dzwonienia liczymy ze znacznikow czasu w CDR (time-start, time-end), wiec wymaga to dopisania tych pol
+# w 3CX i w CDR_FIELDS. Gdy rekord ich nie ma, filtr nie dziala (ticket powstaje jak dawniej).
+# 0 = filtr wylaczony.
+MISSED_CALL_MIN_RING_SECONDS = float(os.getenv("MISSED_CALL_MIN_RING_SECONDS", "15"))

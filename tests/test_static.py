@@ -33,7 +33,7 @@ for _key, _value in {
 }.items():
     os.environ.setdefault(_key, _value)
 
-MODULES = ["utils", "logger", "db", "glpi_client", "glpi_cache", "tickets", "cdr_to_glpi", "admin_panel"]
+MODULES = ["utils", "logger", "call_groups", "db", "glpi_client", "glpi_cache", "tickets", "cdr_to_glpi", "admin_panel"]
 
 
 def top_level_definitions(module_name):

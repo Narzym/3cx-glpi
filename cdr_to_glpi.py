@@ -23,6 +23,7 @@ from datetime import datetime
 from io import StringIO
 
 import config as cfg
+from call_groups import MissedCallCollector, merge_missed_legs
 from db import init_db, is_verbose_log_enabled, mark_as_done, mark_as_failed, save_it_cdr
 from glpi_cache import refresh_glpi_phones_cache
 from glpi_client import GLPIRequestError, create_glpi_ticket
@@ -33,10 +34,22 @@ from tickets import (
     resolve_owner_id,
     resolve_ticket_location_id,
 )
+from utils import duration_to_seconds, parse_cdr_time
 
 # Zabezpieczenie: gdyby 3CX wysyłało dane bez znaku nowej linii, nie pozwalamy
 # buforowi rosnąć w nieskończoność.
 MAX_CDR_BUFFER_BYTES = 1_000_000
+
+# Co ile sekund petla odbioru "budzi sie" bez danych z 3CX, zeby wyslac ticket z zebranych nieodebranych.
+LOOP_TICK_SECONDS = 1.0
+
+# Pola, bez ktorych rekord CDR nie ma sensu, oraz opcjonalne znaczniki czasu (do czasu oczekiwania).
+REQUIRED_CDR_FIELDS = ("callid", "duration", "from-no", "from-dispname", "to-no", "final-dn", "final-dispname")
+TIME_CDR_FIELDS = (("time-start", "time_start"), ("time-answered", "time_answered"), ("time-end", "time_end"))
+
+_unparsed_time_fields = set()
+_missed_collector = None
+_warned_no_ring_time = False
 
 
 # =========================
@@ -48,30 +61,6 @@ def is_missed_call_ticket_time():
     return cfg.MISSED_CALL_START_HOUR <= now.hour < cfg.MISSED_CALL_END_HOUR
 
 
-def duration_to_seconds(duration):
-    duration = str(duration).strip()
-
-    if not duration:
-        return None
-
-    try:
-        if ":" not in duration:
-            return int(float(duration))
-
-        parts = [int(part.strip()) for part in duration.split(":")]
-
-        if len(parts) == 3:
-            hours, minutes, seconds = parts
-            return hours * 3600 + minutes * 60 + seconds
-
-        if len(parts) == 2:
-            minutes, seconds = parts
-            return minutes * 60 + seconds
-
-        return None
-
-    except Exception:
-        return None
 
 
 def is_zero_duration(duration):
@@ -89,10 +78,14 @@ def is_missed_call_cdr(cdr):
     1. final-dn (lub awaryjnie to-no) jest jednym z naszych numerow IT
     2. duration = 0
     3. lub polaczenie zakonczylo sie bezposrednio na numerze kolejki (517 lub 699) #699 to kolejka z sal wykładowych
+    4. lub final-dn to akcja konca kolejki (np. "EndCall"): nikt nie odebral, choc 3CX policzyl kilka sekund
     """
 
     final_dn = str(cdr.get("final_dn") or "").strip()
     to_no = str(cdr.get("to_no") or "").strip()
+
+    if final_dn.lower() in cfg.MISSED_CALL_END_ACTIONS:
+        return to_no in cfg.MISSED_CALL_FINAL_DNS
 
     target_number = final_dn or to_no
 
@@ -112,10 +105,31 @@ def is_missed_call_cdr(cdr):
 # PARSOWANIE CDR
 # =========================
 
+def validate_cdr_layout():
+    """Zwraca liste problemow z ustawieniem CDR_FIELDS (pusta lista = uklad poprawny)."""
+
+    layout = list(cfg.CDR_FIELDS)
+    present = set(layout) | ({"callid"} if "historyid" in layout else set())
+    problems = []
+
+    missing = [name for name in REQUIRED_CDR_FIELDS if name not in present]
+
+    if missing:
+        problems.append(f"w CDR_FIELDS brakuje wymaganych pol: {', '.join(missing)}")
+
+    duplicates = sorted({name for name in layout if layout.count(name) > 1})
+
+    if duplicates:
+        problems.append(f"w CDR_FIELDS powtarzaja sie pola: {', '.join(duplicates)}")
+
+    return problems
+
+
 def parse_cdr_line(line: str):
     """
-    Aktualna struktura CDR po przywroceniu final-dn:
-    callid, duration, from-no, from-dispname, to-no, final-dn, final-dispname
+    Uklad rekordu CDR jest opisany w config.py (CDR_FIELDS) i musi byc zgodny z ustawieniami 3CX.
+    Domyslnie: callid, duration, from-no, from-dispname, to-no, final-dn, final-dispname.
+    Opcjonalnie na koncu: time-start, time-answered, time-end (czas oczekiwania w tickecie).
 
     from-dn dalej pomijamy, bo nie jest nam potrzebne.
     final-dn wraca, bo jest najlepszy do ownera i missed calls.
@@ -125,42 +139,55 @@ def parse_cdr_line(line: str):
     values = next(reader)
     values = [v.strip() for v in values]
 
-    if len(values) < 7:
-        raise ValueError(f"Za malo wartosci w CDR: {len(values)}. Oczekiwano 7 pol.")
+    layout = list(cfg.CDR_FIELDS)
+    named = {name: values[index] for index, name in enumerate(layout) if index < len(values)}
 
-    if len(values) > 7 and is_verbose_log_enabled("log_cdr_payload"):
-        log("CDR DEBUG", f"CDR ma {len(values)} pol, ale parser uzywa pierwszych 7. Sprawdz ustawienia 3CX.")
+    if "callid" not in named and "historyid" in named:
+        named["callid"] = named["historyid"]
 
-    callid = values[0]
+    missing = [name for name in REQUIRED_CDR_FIELDS if name not in named]
+
+    if missing:
+        raise ValueError(
+            f"Za malo wartosci w CDR: {len(values)}. Brakuje pol: {', '.join(missing)}. "
+            f"Oczekiwany uklad (CDR_FIELDS): {', '.join(layout)}."
+        )
+
+    if len(values) > len(layout) and is_verbose_log_enabled("log_cdr_payload"):
+        log("CDR DEBUG", f"CDR ma {len(values)} pol, ale CDR_FIELDS opisuje {len(layout)}. Nadmiarowe sa ignorowane. Sprawdz ustawienia 3CX.")
+
+    callid = named["callid"]
 
     if callid.startswith("Call "):
         callid = callid[5:]
 
-    fields = [
-        (1, "callid", callid),
-        (2, "duration", values[1]),
-        (3, "from-no", values[2]),
-        (4, "from-dispname", values[3]),
-        (5, "to-no", values[4]),
-        (6, "final-dn", values[5]),
-        (7, "final-dispname", values[6]),
-    ]
+    named["callid"] = callid
 
     cdr = {
         "raw_line": line,
         "raw_values_count": len(values),
         "numbered_fields": [
-            {"nr": nr, "field": name, "value": value}
-            for nr, name, value in fields
+            {"nr": index + 1, "field": name, "value": named.get(name, "")}
+            for index, name in enumerate(layout)
         ],
         "callid": callid,
-        "duration": values[1],
-        "from_no": values[2],
-        "from_dispname": values[3],
-        "to_no": values[4],
-        "final_dn": values[5],
-        "final_dispname": values[6],
+        "duration": named["duration"],
+        "from_no": named["from-no"],
+        "from_dispname": named["from-dispname"],
+        "to_no": named["to-no"],
+        "final_dn": named["final-dn"],
+        "final_dispname": named["final-dispname"],
     }
+
+    for field_name, key in TIME_CDR_FIELDS:
+        raw_value = named.get(field_name, "")
+        parsed = parse_cdr_time(raw_value)
+
+        if raw_value not in ("", "0", "-") and parsed is None and field_name not in _unparsed_time_fields:
+            _unparsed_time_fields.add(field_name)
+            log("ERROR", f"Nie rozpoznano formatu czasu w polu {field_name}: '{raw_value}'. Czas oczekiwania nie bedzie pokazywany dla tego pola.")
+
+        cdr[key] = parsed
 
     # Aliasy dla reszty logiki, zeby nie robic piruetow w kazdej funkcji.
     cdr["caller_number"] = cdr["from_no"]
@@ -218,31 +245,19 @@ def handle_cdr_line(line: str):
         log("SPOZA IT", line)
         return
 
-    is_missed_call = is_missed_call_cdr(cdr)
-    location_id = resolve_ticket_location_id(cdr)
-
-    if is_missed_call:
-        log("CDR TYPE", f"Nieodebrane. duration={cdr['duration']}, to-no={cdr['to_no']}, final-dn={cdr['final_dn']}, final-dispname={cdr['final_dispname']}, from-dispname={cdr['from_dispname']}")
-
-        if not is_missed_call_ticket_time():
-            log("POMINIETO GLPI", "Nieodebrane polaczenie poza godzinami 08:00-20:00. Nie tworze ticketa i nie zapisuje do bazy.")
-            return
-
-        payload = build_missed_call_payload(cdr, location_id)
-
-        try:
-            status_code, ticket_id = create_glpi_ticket(payload)
-            log("GLPI SUCCESS", f"Utworzono ticket z nieodebranego polaczenia. Ticket ID: {ticket_id}. HTTP {status_code}. location_id={location_id}")
-
-        except GLPIRequestError as e:
-            log("GLPI ERROR", e)
-
-        except Exception as e:
-            log("GLPI ERROR", f"Nieoczekiwany blad przy nieodebranym polaczeniu: {type(e).__name__}: {e}")
-
+    if is_missed_call_cdr(cdr):
+        handle_missed_call_record(cdr)
         return
 
-    log("CDR TYPE", f"Odebrane. duration={cdr['duration']}, to-no={cdr['to_no']}, final-dn={cdr['final_dn']}, final-dispname={cdr['final_dispname']}, from-dispname={cdr['from_dispname']}")
+    log("CDR TYPE", f"Odebrane. callid={cdr['callid']}, from-no={cdr['from_no']}, duration={cdr['duration']}, to-no={cdr['to_no']}, final-dn={cdr['final_dn']}, final-dispname={cdr['final_dispname']}, from-dispname={cdr['from_dispname']}")
+
+    # Polaczenie odebrane: nieodebrane rekordy tego samego polaczenia (niedobrane nogi kolejki) odrzucamy.
+    dropped = get_missed_collector().note_answered(cdr)
+
+    if dropped:
+        log("DEDUP", f"Polaczenie odebrane. Pominieto {dropped} nieodebranych rekordow tego samego polaczenia (nogi kolejki).")
+
+    location_id = resolve_ticket_location_id(cdr)
 
     record_id = save_it_cdr(cdr)
 
@@ -250,7 +265,6 @@ def handle_cdr_line(line: str):
     log("IT", f"CDR: {line}")
 
     owner_id = resolve_owner_id(cdr)
-
 
     payload = build_answered_call_payload(cdr, owner_id, location_id)
 
@@ -269,6 +283,111 @@ def handle_cdr_line(line: str):
         error_text = f"Nieoczekiwany blad GLPI: {type(e).__name__}: {e}"
         log("GLPI ERROR", error_text)
         mark_as_failed(record_id, None, error_text)
+
+
+def handle_missed_call_record(cdr):
+    """Rekord nieodebrany: wchodzi do grupy i czeka, az nikt z tego samego polaczenia nie odbierze."""
+
+    log("CDR TYPE", f"Nieodebrane. callid={cdr['callid']}, from-no={cdr['from_no']}, duration={cdr['duration']}, to-no={cdr['to_no']}, final-dn={cdr['final_dn']}, final-dispname={cdr['final_dispname']}, from-dispname={cdr['from_dispname']}")
+
+    if not is_missed_call_ticket_time():
+        log("POMINIETO GLPI", "Nieodebrane polaczenie poza godzinami 08:00-20:00. Nie tworze ticketa i nie zapisuje do bazy.")
+        return
+
+    collector = get_missed_collector()
+    outcome = collector.add_missed(cdr)
+
+    if outcome == "immediate":
+        create_missed_call_ticket([cdr])
+    elif outcome == "suppressed":
+        log("DEDUP", "Pominieto rekord nieodebranego polaczenia: to samo polaczenie jest juz rozstrzygniete (odebrane albo ma ticket).")
+    else:
+        log("DEDUP", f"Nieodebrane zebrane w grupe ({outcome}). Ticket powstanie po {collector.window:g}s, o ile nikt nie odbierze.")
+
+
+def get_missed_collector():
+    """Jeden wspolny zbieracz nieodebranych rekordow (okno czasowe z MISSED_CALL_GROUP_WINDOW_SECONDS)."""
+
+    global _missed_collector
+
+    if _missed_collector is None:
+        _missed_collector = MissedCallCollector(cfg.MISSED_CALL_GROUP_WINDOW_SECONDS)
+
+    return _missed_collector
+
+
+def reset_missed_collector():
+    global _missed_collector
+    _missed_collector = None
+
+
+def should_skip_short_missed_call(cdr):
+    """
+    True, gdy polaczenie dzwonilo krocej niz MISSED_CALL_MIN_RING_SECONDS (zwykle pomylka albo odlozona
+    sluchawka). Czas dzwonienia pochodzi ze znacznikow czasu w CDR; bez nich nie filtrujemy (fail-open).
+    """
+
+    global _warned_no_ring_time
+
+    minimum = cfg.MISSED_CALL_MIN_RING_SECONDS
+
+    if minimum <= 0:
+        return False
+
+    ring_seconds = cdr.get("wait_seconds")
+
+    if ring_seconds is None:
+        if not _warned_no_ring_time:
+            _warned_no_ring_time = True
+            log("ERROR", f"MISSED_CALL_MIN_RING_SECONDS={minimum:g}, ale rekord CDR nie ma time-start/time-end, wiec nie da sie ustalic czasu dzwonienia. Tickety z krotkich nieodebranych powstaja jak dotad. Dopisz te pola w 3CX i w CDR_FIELDS.")
+
+        return False
+
+    return ring_seconds < minimum
+
+
+def create_missed_call_ticket(legs):
+    """Tworzy JEDEN ticket z listy rekordow tego samego nieodebranego polaczenia."""
+
+    cdr = merge_missed_legs(legs)
+
+    if should_skip_short_missed_call(cdr):
+        log("POMINIETO GLPI", f"Nieodebrane polaczenie od {cdr['from_dispname'] or cdr['from_no']} dzwonilo {cdr['wait_seconds']:.0f}s (mniej niz {cfg.MISSED_CALL_MIN_RING_SECONDS:g}s). Nie tworze ticketa.")
+        return
+
+    location_id = resolve_ticket_location_id(cdr)
+    payload = build_missed_call_payload(cdr, location_id)
+
+    try:
+        status_code, ticket_id = create_glpi_ticket(payload)
+        log("GLPI SUCCESS", f"Utworzono ticket z nieodebranego polaczenia. Ticket ID: {ticket_id}. HTTP {status_code}. location_id={location_id}. Rekordow CDR w polaczeniu: {len(legs)}")
+
+    except GLPIRequestError as e:
+        log("GLPI ERROR", e)
+
+    except Exception as e:
+        log("GLPI ERROR", f"Nieoczekiwany blad przy nieodebranym polaczeniu: {type(e).__name__}: {e}")
+
+
+def flush_pending_missed_calls(force=False):
+    """Tworzy tickety z grup, ktorych czas oczekiwania minal (force=True: ze wszystkich, np. po zerwaniu polaczenia)."""
+
+    for legs in get_missed_collector().pop_due(force=force):
+        try:
+            create_missed_call_ticket(legs)
+        except Exception as e:
+            log("ERROR", f"Nie udalo sie utworzyc ticketu z grupy nieodebranych ({len(legs)} rekordow): {type(e).__name__}: {e}")
+            log("ERROR", traceback.format_exc())
+
+
+def safe_flush_pending_missed_calls(force=False):
+    """Jak flush_pending_missed_calls, ale nigdy nie przepuszcza wyjatku do petli odbioru z 3CX."""
+
+    try:
+        flush_pending_missed_calls(force=force)
+    except Exception as e:
+        log("ERROR", f"Nieoczekiwany blad przy wysylaniu zebranych nieodebranych: {type(e).__name__}: {e}")
+        log("ERROR", traceback.format_exc())
 
 
 def safe_handle_cdr_line(line):
@@ -401,6 +520,10 @@ def connect_to_3cx():
 
                 keepalive_info = configure_tcp_keepalive(sock)
 
+                # Krotki timeout odbioru: bez danych petla i tak "budzi sie" co chwile, zeby wyslac
+                # ticket z zebranych nieodebranych po uplywie okna czasowego.
+                sock.settimeout(LOOP_TICK_SECONDS)
+
                 local_addr = sock.getsockname()
                 remote_addr = sock.getpeername()
 
@@ -411,7 +534,11 @@ def connect_to_3cx():
                 buffer = b""
 
                 while True:
-                    data = sock.recv(4096)
+                    try:
+                        data = sock.recv(4096)
+                    except socket.timeout:
+                        safe_flush_pending_missed_calls()
+                        continue
 
                     if not data:
                         raise ConnectionError(
@@ -424,8 +551,14 @@ def connect_to_3cx():
                     for line in lines:
                         safe_handle_cdr_line(line)
 
+                    safe_flush_pending_missed_calls()
+
         except Exception as e:
             log("ERROR", describe_connection_error(e, connection_started_at))
+
+            # Po zerwaniu nie ma juz na co czekac: zebrane nieodebrane zamieniamy od razu w tickety.
+            safe_flush_pending_missed_calls(force=True)
+
             log("INFO", f"Reconnecting in {cfg.RECONNECT_DELAY}s...")
             time.sleep(cfg.RECONNECT_DELAY)
 
@@ -436,6 +569,14 @@ def connect_to_3cx():
 
 if __name__ == "__main__":
     init_db()
+
+    layout_problems = validate_cdr_layout()
+
+    if layout_problems:
+        log("ERROR", "Bledne ustawienie CDR_FIELDS: " + "; ".join(layout_problems) + ". Wszystkie rekordy CDR beda odrzucane!")
+
+    if cfg.MISSED_CALL_MIN_RING_SECONDS > 0 and not {"time-start", "time-end"} <= set(cfg.CDR_FIELDS):
+        log("ERROR", f"MISSED_CALL_MIN_RING_SECONDS={cfg.MISSED_CALL_MIN_RING_SECONDS:g}, ale CDR_FIELDS nie zawiera time-start i time-end. Filtr krotkich nieodebranych NIE bedzie dzialal, dopoki ich nie dopiszesz (w 3CX i w .env).")
 
     # Rozgrzewka cache telefonow, zeby pierwsze polaczenie po starcie nie czekalo na GLPI.
     try:

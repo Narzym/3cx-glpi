@@ -109,7 +109,9 @@ class TestCdrLayout(AppTestCase):
 
     def test_extra_columns_are_ignored_so_3cx_can_be_changed_first(self):
         """Najpierw mozna dopisac pola w 3CX, a .env zmienic pozniej - nic sie nie psuje."""
-        cdr = cdr_to_glpi.parse_cdr_line(line10("c1", "00:00:00", "1", "a", "699", "519", "x", ts(0), "", ts(20)))
+        # Uklad 7 pol ustawiony jawnie: inaczej test zalezy od CDR_FIELDS w .env na danej maszynie.
+        with mock.patch.object(cfg, "CDR_FIELDS", LAYOUT_10[:7]):
+            cdr = cdr_to_glpi.parse_cdr_line(line10("c1", "00:00:00", "1", "a", "699", "519", "x", ts(0), "", ts(20)))
         self.assertEqual(cdr["final_dn"], "519")
         self.assertIsNone(cdr["time_start"])
 
